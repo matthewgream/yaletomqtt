@@ -12,7 +12,11 @@
 //
 // Every bridge with requests answers ping (who and where it is, how long it's been up, how its connections are), describe (its ops,
 // their arguments, which of them write) and refresh (read the device afresh, and publish). Its own ops follow; `<tool> request <op>
-// key=value …` sends any of them, so every op can be reached even without a command for it.
+// key=value …` sends any of them, so every op can be reached even without a command for it. A command that asks for one op is named
+// as the op is (modbus-read; typed as two words, it's found too), so that help and describe say the same.
+//
+// A command: { help, usage, flags, aliases, write, run, show } - write is true for one that changes the device (--confirm asks first),
+// or a function of its words (winter on writes, winter alone doesn't).
 //
 // This file is copied, byte-identical, into each repo that has a tool (include/huustool-lib.js); the master is huusmon's.
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -479,7 +483,7 @@ function showHelp(ctx, tool, invoked) {
     const walk = (commands, path) => {
         for (const [name, c] of Object.entries(commands)) {
             if (c.commands) walk(c.commands, [...path, name]);
-            else rows.push([[...path, name, c.usage || ''].join(' ').trim(), c.write ? ctx.level('warn', 'write') : '', c.help || '']);
+            else rows.push([[...path, [name, ...(c.aliases || [])].join('|'), c.usage || ''].join(' ').trim(), c.write ? ctx.level('warn', 'write') : '', c.help || '']);
         }
     };
     walk(commandsOf(tool), []);
@@ -569,6 +573,14 @@ function commandFlags(command, words) {
     return { rest, flags };
 }
 
+// a command by its name, or one of its aliases; and a command named for its bridge's op (modbus-read) typed as two words (modbus read)
+function findCommand(level, rest) {
+    const byName = (word) => (Object.hasOwn(level, word) ? level[word] : Object.values(level).find((c) => c.aliases?.includes(word)));
+    let c = byName(rest[0]);
+    if (!c && rest.length > 1 && (c = byName(`${rest[0]}-${rest[1]}`))) rest.splice(0, 2, `${rest[0]}-${rest[1]}`);
+    return c;
+}
+
 // run one command of a tool: words after the tool's name; its exit code
 async function runTool(ctx, tool, words, invoked) {
     const commands = commandsOf(tool);
@@ -579,7 +591,7 @@ async function runTool(ctx, tool, words, invoked) {
         rest = [...words];
     if (rest.length === 0) rest = [tool.default || 'status'];
     while (rest.length) {
-        const c = level[rest[0]];
+        const c = findCommand(level, rest);
         if (!c) break;
         path.push(rest.shift());
         if (c.commands) level = c.commands;
@@ -598,7 +610,8 @@ async function runTool(ctx, tool, words, invoked) {
     const parsed = commandFlags(command, rest);
     const flags = parsed.flags;
     rest = parsed.rest;
-    if (command.write) await ctx.confirm(`${invoked} ${path.join(' ')} ${rest.join(' ')}`.trim());
+    const writes = typeof command.write === 'function' ? command.write(rest, flags) : command.write; // a function: whether these words write
+    if (writes) await ctx.confirm(`${invoked} ${path.join(' ')} ${rest.join(' ')}`.trim());
     const result = await command.run(ctx, rest, flags);
     if (result !== undefined) {
         if (ctx.json) ctx.print(JSON.stringify(result, null, 2));
