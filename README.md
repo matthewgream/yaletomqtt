@@ -34,7 +34,8 @@ Not affiliated with Yale.
 | `yale/locks/<id>` | yes | `{"id","name","house_id","model","state":"locked"\|"unlocked"\|"locking"\|"unlocking"\|"jammed"\|"unknown","door":"open"\|"closed"\|"unknown"\|"disabled","battery":70,"bridge":"online"\|"offline","ts"}` |
 | `yale/events` | no | each operation and door change — see below |
 | `yale/status` | yes | `online` (connected to Yale) or `offline` |
-| `yale/request` | — | `{"lock":"Front door","action":"lock"}`, `{"action":"unlock"}` |
+| `yale/request` | — | `{"id":"…","op":"lock","lock":"Front door"}`, `{"op":"unlock"}`; the older `{"action":"lock"}` too — see below |
+| `yale/response` | no | each request's answer: `{"id","op","ok":true,"result":{…}}` or `{"id","op","ok":false,"error"}` |
 
 `state` is `unknown` while the lock can't be reached (its bridge offline); `door` is `disabled` without its door sensor.
 
@@ -57,14 +58,41 @@ The push from Yale says what state the lock is in, not who or how: an operation 
 it's in - is a `state` event, and only if the state isn't the one already known. The lock's detail (its bridge, battery) is
 read every 15 minutes, and at once when a lock whose bridge reads offline is heard from.
 
-Requests — the lock by id or name, or left out when there's only one:
+Requests — the house's huustool protocol (`include/huustool_bridge.py`): `{"id","op",…}` on `yale/request`, the
+answer on `yale/response`, carrying the request's `id`. The lock by id or name, or left out when there's only one:
+
+| op | takes | |
+|---|---|---|
+| `ping` | | name, host, uptime, and Yale's connection, its push, each lock (`link`) |
+| `describe` | | the ops, their arguments, which write |
+| `refresh` | | each lock's detail afresh from Yale, published |
+| `lock`, `unlock` | `lock` | the operation, waited for (60 s): `{"lock","id","action","state","door"}`. Logged |
+| `log` | `lock`, `limit` (1..50, 10) | Yale's activity log for the lock: `{"ts","type","action","by","method"}` each |
+| `detail` | `lock` | the lock's raw detail from Yale — its keys, PINs, users and push channel redacted |
 
 ```
-mosquitto_pub -t yale/request -m '{"action":"lock"}'
-mosquitto_pub -t yale/request -m '{"lock":"FRONT DOOR","action":"unlock"}'
+mosquitto_pub -t yale/request -m '{"id":"1","op":"lock"}'
+mosquitto_pub -t yale/request -m '{"lock":"FRONT DOOR","action":"unlock"}'     the older form: still works
 ```
 
-The result shows on `yale/locks/…` and `yale/events` as the lock reports it.
+The result shows on `yale/locks/…` and `yale/events` as the lock reports it; a refused request is an event too
+(`{"type":"request","ok":false,…}`). `requests=read` refuses lock and unlock, `requests=none` takes no requests;
+`all` by default.
+
+### The tool: `yale`
+
+`yale.js` - `huustool yale <command>`, or on its own, `./yale.js <command>` (after `npm install`):
+
+    yale [status]              the daemon, Yale's connection and push, each lock (its bridge, battery, state)
+    yale state                 each lock: locked or not, its door, battery, bridge
+    yale lock [lock]           lock it (with only one lock, its name left out)
+    yale unlock [lock]         unlock it
+    yale log [lock] [-n N]     Yale's activity log: who did what, how
+    yale detail [lock]         the lock's raw detail (redacted)
+    yale events                follow what happens, live
+    yale ping | describe | refresh | request <op> key=value… | watch
+
+`make install` links it into `/usr/local/lib/huustool/`, where `huustool` finds it.
 
 ## Build and install
 
@@ -80,6 +108,7 @@ Python 3.10 or newer, and python3-venv; the dependencies (`requirements.txt`) go
 
     make install            # config  -> /etc/default/yaletomqtt
                             # unit    -> yaletomqtt.service (enabled, restarted), running from this directory
+                            # tool    -> /usr/local/lib/huustool/yale.js (a link)
     make restart
 
 ## Configuration
@@ -92,6 +121,9 @@ A `key=value` config file (`--config <file>`, default `yaletomqtt.cfg`); each ke
 | `mqtt-client` | `yaletomqtt` | client id (prefix) |
 | `mqtt-topic` | `yale` | the topics' prefix |
 | `token-file` | `/var/lib/yaletomqtt/tokens.json` | the OAuth tokens (root only), written by `--authorize` |
+| `requests` | `all` | `all`, `read` (lock and unlock refused), `none` (no requests) |
+| `mqtt-username` | (none) | the broker's login, if it has one |
+| `mqtt-password` | (none) | its password (in the startup line only as `(set)`) |
 | `debug` | `false` | log every event and change, and yalexs's own debug |
 
 ## License

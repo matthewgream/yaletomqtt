@@ -1,0 +1,8 @@
+{
+  "name": "yale-tool",
+  "private": true,
+  "description": "yale: the huustool tool for yaletomqtt",
+  "dependencies": {
+    "mqtt": "^5.15.1"
+  }
+}

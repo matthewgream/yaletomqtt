@@ -18,10 +18,14 @@
 #                        was away): {"type":"state","lock","id","state","was","ts"}; the bridge: {"type":"bridge","lock","id","bridge","ts"};
 #                        and {"type":"request","ok":false,"error"} for a refused request
 #   <topic>/status       retained: online (connected to Yale, push running) / offline
-#   <topic>/request      {"lock":<id or name>,"action":"lock"|"unlock"} ("lock" may be left out when there's only one)
+#   <topic>/request      {"id":"…","op":"lock"|"unlock","lock":<id or name>} ("lock" may be left out when there's only one); the
+#                        older {"lock":…,"action":"lock"|"unlock"} still works. And ping, describe, refresh (each lock's detail
+#                        afresh), log (Yale's activity log), detail (a lock's raw detail, its keys redacted) - huustool's yale
+#   <topic>/response     {"id","op","ok":true,"result":{…}} or {"id","op","ok":false,"error"}; a refusal is an event too
 #
 # Settings: a key=value config file (--config <file>, default yaletomqtt.cfg), each also a --key value flag:
 #   mqtt-server=mqtt://localhost mqtt-client=yaletomqtt mqtt-topic=yale token-file=/var/lib/yaletomqtt/tokens.json debug=false
+#   requests=all (read: lock and unlock refused; none: no requests) mqtt-username= mqtt-password= (the broker's login, if it has one)
 # -----------------------------------------------------------------------------------------------------------------------------------------
 
 import asyncio
@@ -46,6 +50,8 @@ from yalexs.manager.const import CONF_BRAND
 from yalexs.manager.data import YaleXSData
 from yalexs.manager.gateway import Gateway
 from yalexs.util import get_latest_activity, update_lock_detail_from_activity
+
+from include.huustool_bridge import RequestError, Requests, redact
 
 CONFIG_FILE_DEFAULT = "yaletomqtt.cfg"
 ACCOUNT_LINK = "account-link.nabucasa.com"  # Nabu Casa's OAuth account linking, as Home Assistant's cloud uses it
@@ -85,7 +91,8 @@ def config_load(argv):
     except OSError as e:
         print(f"config: could not load '{file}': {e}", file=sys.stderr)
     config.update(flags)
-    print(f"config: file='{file}', " + ", ".join(f"{k}='{v}'" for k, v in config.items()))
+    secret = lambda k: any(w in k for w in ("pass", "token", "secret", "key"))  # in the startup line only as set
+    print(f"config: file='{file}', " + ", ".join(f"{k}='{'(set)' if secret(k) and v else v}'" for k, v in config.items()))
     return config
 
 
@@ -95,6 +102,10 @@ MQTT_CLIENT = config.get("mqtt-client", "yaletomqtt")
 TOPIC = config.get("mqtt-topic", "yale")
 TOKEN_FILE = Path(config.get("token-file", "/var/lib/yaletomqtt/tokens.json"))
 DEBUG = config.get("debug", "false") in ("true", "1")
+REQUESTS = config.get("requests", "all")
+MQTT_USERNAME = config.get("mqtt-username", "")
+MQTT_PASSWORD = config.get("mqtt-password", "")
+LOG_LIMIT = 50  # a log request: at most this many activities
 
 logging.basicConfig(level=logging.DEBUG if DEBUG else logging.WARNING, format="%(name)s: %(message)s")
 log = print
@@ -242,6 +253,23 @@ class Bridge:
         self.gateway = None
         self.detail_at = {}  # lock id -> when its detail was last read
         self.newest = {}  # lock id -> the start of the newest operation published, or there at start: older ones aren't news
+        self.requests = Requests(
+            "yaletomqtt",
+            self.publish,
+            {
+                "refresh": {"help": "each lock's detail afresh from Yale, and published", "run": self.op_refresh},
+                "lock": {"args": "lock (id or name; only one: may be left out)", "help": "lock it", "write": True, "run": lambda r: self.operate(r, "lock")},
+                "unlock": {"args": "lock (id or name; only one: may be left out)", "help": "unlock it", "write": True, "run": lambda r: self.operate(r, "unlock")},
+                "log": {"args": f"lock, limit (1..{LOG_LIMIT}, 10)", "help": "Yale's activity log for the lock: who did what, how", "run": self.op_log},
+                "detail": {"args": "lock", "help": "the lock's raw detail from Yale (its keys redacted)", "run": self.op_detail},
+            },
+            REQUESTS,
+            ping=self.ping,
+            refused=lambda op, error, request: self.event({"type": "request", "ok": False, "error": error, "request": request}),
+            legacy=lambda r: r.get("action") if r.get("action") in ("lock", "unlock") else None,
+            log=log,
+            debug=DEBUG,
+        )
 
     # ---- publishing
 
@@ -376,33 +404,27 @@ class Bridge:
             loop.create_task(self.refresh(lock_id))  # word from a lock whose bridge reads offline: it may be back
         loop.create_task(self.update(lock_id))
 
-    # ---- requests: {"lock": id or name, "action": "lock"|"unlock"}
+    # ---- requests (huustool's protocol): lock, unlock, refresh, log, detail; ping's own part
 
-    async def request(self, text):
-        def refuse(error):
-            log(f"request: {error}: {text[:200]}")
-            self.event({"type": "request", "ok": False, "error": error, "request": text[:200]})
+    def ping(self):
+        locks = [{"name": st["name"], "id": lock_id, "state": st["state"], "bridge": st["bridge"]} for lock_id, st in self.states.items()]
+        return {"link": {"yale": {"ok": self.online, "connected": self.data is not None, "push": None if self.data is None else bool(self.data.push_updates_connected)}, "locks": locks}}
 
+    def choose(self, r):
         if self.data is None:
-            return refuse("not connected to Yale yet")
-        try:
-            r = json.loads(text)
-        except ValueError:
-            return refuse("not JSON")
-        if not isinstance(r, dict):
-            return refuse("not a JSON object")
-        action = str(r.get("action", "")).lower()
-        if action not in ("lock", "unlock"):
-            return refuse('"action" is "lock" or "unlock"')
+            raise RequestError("not connected to Yale yet")
         locks = list(self.data.locks)
-        if "lock" in r:
+        if r.get("lock") is not None:
             want = str(r["lock"]).lower()
             matches = [x for x in locks if x.device_id.lower() == want or (x.device_name or "").lower() == want]
         else:
             matches = locks if len(locks) == 1 else []
         if len(matches) != 1:
-            return refuse(f'no single lock {r.get("lock", "")!r} (there\'s: {", ".join(f"{x.device_name} [{x.device_id}]" for x in locks)})')
-        lock = matches[0]
+            raise RequestError(f'no single lock {r.get("lock", "")!r} (there\'s: {", ".join(f"{x.device_name} [{x.device_id}]" for x in locks)})')
+        return matches[0]
+
+    async def operate(self, r, action):
+        lock = self.choose(r)
         detail = self.data.get_device_detail(lock.device_id)
         hyper_bridge = bool(detail.bridge and detail.bridge.hyper_bridge)
         log(f"request: {action} {lock.device_name} [{lock.device_id}]{' (its bridge is offline)' if detail.bridge and not detail.bridge_is_online else ''}")
@@ -411,10 +433,8 @@ class Bridge:
 
         def result(task):  # the operation's outcome, whenever it comes: on time, or after it was reported as unanswered
             self.pending.discard(task)
-            if task.cancelled():
+            if task.cancelled() or task.exception() is not None:
                 return
-            if (e := task.exception()) is not None:
-                return refuse(f"{action} failed: {type(e).__name__}: {e}")
             for activity in task.result() or []:
                 update_lock_detail_from_activity(detail, activity)
             data.async_signal_device_id_update(lock.device_id)
@@ -426,7 +446,42 @@ class Bridge:
         task.add_done_callback(result)
         done, _ = await asyncio.wait({task}, timeout=REQUEST_TIMEOUT)
         if not done:
-            refuse(f"{action} has had no answer in {REQUEST_TIMEOUT}s (the lock or its bridge offline?) - still waiting for one")
+            raise RequestError(f"{action} has had no answer in {REQUEST_TIMEOUT}s (the lock or its bridge offline?) - still waiting for one")
+        if (e := task.exception()) is not None:
+            raise RequestError(f"{action} failed: {type(e).__name__}: {e}")
+        state = self.lock_state(lock.device_id)
+        return {"lock": state["name"], "id": lock.device_id, "action": action, "state": state["state"], "door": state["door"]}
+
+    async def op_refresh(self, r):
+        if self.data is None:
+            raise RequestError("not connected to Yale yet")
+        for lock in list(self.data.locks):
+            await self.refresh(lock.device_id)
+            await self.update(lock.device_id, force=True)
+        return {"locks": [self.states[lock.device_id] for lock in self.data.locks if lock.device_id in self.states]}
+
+    async def op_log(self, r):
+        lock = self.choose(r)
+        limit = r.get("limit", 10)
+        if not isinstance(limit, int) or not 1 <= limit <= LOG_LIMIT:
+            raise RequestError(f"limit: 1..{LOG_LIMIT}")
+        detail = self.data.get_device_detail(lock.device_id)
+        token = await self.gateway.async_get_access_token()
+        found = await self.gateway.api.async_get_house_activities(token, detail.house_id, limit=limit)
+        entries = []
+        for a in sorted((a for a in found if a.device_id == lock.device_id), key=lambda a: a.activity_start_time, reverse=True):
+            entries.append({
+                "ts": int(a.activity_start_time.timestamp()),
+                "type": a.activity_type.name.lower() if hasattr(a.activity_type, "name") else str(a.activity_type),
+                "action": a.action,
+                "by": a.operated_by if isinstance(a, LockOperationActivity) else None,
+                "method": method_of(a),
+            })  # fmt: skip
+        return {"lock": lock.device_name, "id": lock.device_id, "activities": entries[:limit]}  # Yale's limit is a hint: it can send more
+
+    async def op_detail(self, r):
+        lock = self.choose(r)
+        return {"lock": lock.device_name, "id": lock.device_id, "detail": redact(self.data.get_device_detail(lock.device_id).raw)}
 
     # ---- Yale
 
@@ -498,10 +553,12 @@ class Bridge:
         will = aiomqtt.Will(f"{TOPIC}/status", "offline", retain=True)
         while True:
             try:
-                async with aiomqtt.Client(url.hostname or "localhost", port=url.port or 1883, identifier=f"{MQTT_CLIENT}-{secrets.token_hex(3)}", will=will) as client:
+                login = {"username": MQTT_USERNAME, "password": MQTT_PASSWORD} if MQTT_USERNAME else {}
+                async with aiomqtt.Client(url.hostname or "localhost", port=url.port or 1883, identifier=f"{MQTT_CLIENT}-{secrets.token_hex(3)}", will=will, **login) as client:
                     self.mqtt = client
-                    log(f"mqtt: connected to {MQTT_SERVER}, publishing {TOPIC}/#, requests on {TOPIC}/request")
-                    await client.subscribe(f"{TOPIC}/request")
+                    log(f"mqtt: connected to {MQTT_SERVER}, publishing {TOPIC}/#, " + (f"requests on {TOPIC}/request (requests={REQUESTS})" if self.requests.enabled else "no requests (requests=none)"))
+                    if self.requests.enabled:
+                        await client.subscribe(f"{TOPIC}/request")
                     await self.status(self.online)
                     for lock_id, state in self.states.items():
                         await self.publish(f"locks/{lock_id}", {**state, "ts": now()}, retain=True)
@@ -509,7 +566,7 @@ class Bridge:
                     try:
                         async for message in client.messages:
                             if message.topic.matches(f"{TOPIC}/request"):
-                                asyncio.create_task(self.request(message.payload.decode(errors="replace")))
+                                asyncio.create_task(self.requests.handle(message.payload.decode(errors="replace")))
                     finally:
                         sender.cancel()
             except aiomqtt.MqttError as e:

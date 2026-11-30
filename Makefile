@@ -24,7 +24,7 @@ test: $(VENV)
 # once: sign in with the Yale Home account at the link it prints; the tokens go to the config's token-file
 authorize: $(VENV)
 	$(VENV)/bin/python -u $(TARGET).py --config $(CFG_SRC) --authorize
-.PHONY: all clean lint test authorize
+.PHONY: install_tool all clean lint test authorize
 
 ##
 
@@ -42,7 +42,13 @@ install_systemd_service: $(TARGET).service
 install_default: $(CFG_SRC)
 	@echo "installing config from $(CFG_SRC)"
 	install -m 644 $(CFG_SRC) $(DEFAULT_DIR)/$(TARGET)
-install: $(VENV) install_default install_systemd_service
+# its huustool tool: linked where huustool finds the tools (and ./yale.js runs on its own, after npm install)
+TOOL = yale
+TOOL_DIR = /usr/local/lib/huustool
+install_tool: $(TOOL).js
+	mkdir -p $(TOOL_DIR)
+	ln -sf $(CURDIR)/$(TOOL).js $(TOOL_DIR)/$(TOOL).js
+install: $(VENV) install_default install_systemd_service install_tool
 restart:
 	systemctl restart $(TARGET)
 .PHONY: install install_default install_systemd_service restart
