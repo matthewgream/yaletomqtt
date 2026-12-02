@@ -11,13 +11,15 @@
 #
 #   <topic>/locks/<id>   retained, each lock: {"id","name","house_id","model","state":"locked|unlocked|locking|unlocking|jammed|unknown",
 #                        "door":"open|closed|unknown|disabled","battery":0-100,"bridge":"online|offline","ts"}
-#                        - every lock at start: a subscription gets them all, then their changes
+#                        - every lock at start: a subscription gets them all, then their changes; and each refresh, read afresh
+#                        and published changed or not (a lock left alone says nothing for days)
 #   <topic>/events       each operation: {"type":"lock","lock","id","action","state","by","method","ts"}, from Yale's log (who, how);
 #                        each door change: {"type":"door","lock","id","door","action","ts"};
 #                        a state the lock reported with no operation behind it in Yale's log (its bridge back, a turn while it
 #                        was away): {"type":"state","lock","id","state","was","ts"}; the bridge: {"type":"bridge","lock","id","bridge","ts"};
 #                        and {"type":"request","ok":false,"error"} for a refused request
-#   <topic>/status       retained: online (connected to Yale, push running) / offline
+#   <topic>/status       retained: online (connected to Yale, push running) / offline - and afresh each refresh, its beat: a
+#                        status said once, at the connection, is gone from a few days' archive
 #   <topic>/request      {"id":"…","op":"lock"|"unlock","lock":<id or name>} ("lock" may be left out when there's only one); the
 #                        older {"lock":…,"action":"lock"|"unlock"} still works. And ping, describe, refresh (each lock's detail
 #                        afresh), log (Yale's activity log), detail (a lock's raw detail, its keys redacted) - huustool's yale
@@ -25,6 +27,7 @@
 #
 # Settings: a key=value config file (--config <file>, default yaletomqtt.cfg), each also a --key value flag:
 #   mqtt-server=mqtt://localhost mqtt-client=yaletomqtt mqtt-topic=yale token-file=/var/lib/yaletomqtt/tokens.json debug=false
+#   refresh=43200 (seconds: each lock afresh and the status, on the clock - UTC 00:00 and 12:00 - changed or not)
 #   requests=all (read: lock and unlock refused; none: no requests) mqtt-username= mqtt-password= (the broker's login, if it has one)
 # -----------------------------------------------------------------------------------------------------------------------------------------
 
@@ -103,6 +106,7 @@ TOPIC = config.get("mqtt-topic", "yale")
 TOKEN_FILE = Path(config.get("token-file", "/var/lib/yaletomqtt/tokens.json"))
 DEBUG = config.get("debug", "false") in ("true", "1")
 REQUESTS = config.get("requests", "all")
+REFRESH = max(int(config.get("refresh", "43200")), 60)
 MQTT_USERNAME = config.get("mqtt-username", "")
 MQTT_PASSWORD = config.get("mqtt-password", "")
 LOG_LIMIT = 50  # a log request: at most this many activities
@@ -509,16 +513,22 @@ class Bridge:
             log(f"yale: {state['name']}: {state['state']}, door {state['door']}, battery {state['battery']}%")
         await self.status(True)
         push_was = None
+        next_refresh = (int(time.time()) // REFRESH + 1) * REFRESH
         while True:  # changes are signalled; this catches anything that isn't, and notices the push going
             await asyncio.sleep(CHECK_INTERVAL)
             await gateway.async_refresh_access_token_if_needed()
             if self.data.push_updates_connected != push_was:
                 push_was = self.data.push_updates_connected
                 log(f"yale: push updates {'connected' if push_was else 'not connected (polling)'}")
+            clock = time.time() >= next_refresh  # on the clock: each lock read afresh, and published changed or not
+            if clock:
+                next_refresh = (int(time.time()) // REFRESH + 1) * REFRESH
             for lock in list(self.data.locks):
-                if time.time() - self.detail_at.get(lock.device_id, 0) >= DETAIL_INTERVAL:
+                if clock or time.time() - self.detail_at.get(lock.device_id, 0) >= DETAIL_INTERVAL:
                     await self.refresh(lock.device_id)
-                await self.update(lock.device_id)
+                await self.update(lock.device_id, force=clock)
+            if clock:
+                await self.status(True)  # its beat: still connected, said again - so the archive's days have it too
 
     async def yale_forever(self):
         delay = RECONNECT_MIN
