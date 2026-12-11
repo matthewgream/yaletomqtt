@@ -27,7 +27,7 @@
 #
 # Settings: a key=value config file (--config <file>, default yaletomqtt.cfg), each also a --key value flag:
 #   mqtt-server=mqtt://localhost mqtt-client=yaletomqtt mqtt-topic=yale token-file=/var/lib/yaletomqtt/tokens.json debug=false
-#   refresh=43200 (seconds: each lock afresh and the status, on the clock - UTC 00:00 and 12:00 - changed or not)
+#   refresh=21600 (seconds: each lock afresh and the status, on the clock - UTC 00:00, 06:00, 12:00, 18:00 - changed or not)
 #   requests=all (read: lock and unlock refused; none: no requests) mqtt-username= mqtt-password= (the broker's login, if it has one)
 # -----------------------------------------------------------------------------------------------------------------------------------------
 
@@ -106,7 +106,7 @@ TOPIC = config.get("mqtt-topic", "yale")
 TOKEN_FILE = Path(config.get("token-file", "/var/lib/yaletomqtt/tokens.json"))
 DEBUG = config.get("debug", "false") in ("true", "1")
 REQUESTS = config.get("requests", "all")
-REFRESH = max(int(config.get("refresh", "43200")), 60)
+REFRESH = max(int(config.get("refresh", "21600")), 60)
 MQTT_USERNAME = config.get("mqtt-username", "")
 MQTT_PASSWORD = config.get("mqtt-password", "")
 LOG_LIMIT = 50  # a log request: at most this many activities

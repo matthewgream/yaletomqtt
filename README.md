@@ -58,9 +58,9 @@ The push from Yale says what state the lock is in, not who or how: an operation 
 it's in - is a `state` event, and only if the state isn't the one already known. The lock's detail (its bridge, battery) is
 read every 15 minutes, and at once when a lock whose bridge reads offline is heard from.
 
-A lock left alone says nothing for days. So every `refresh` seconds, on the clock (by default 00:00 and 12:00 UTC), each lock's
+A lock left alone says nothing for days. So every `refresh` seconds, on the clock (by default 00:00, 06:00, 12:00 and 18:00 UTC), each lock's
 detail is read afresh and published, changed or not, and `yale/status` said again (its beat): its topics are then never more
-than 12 hours old while Yale answers, and an absence means something.
+than 6 hours old while Yale answers, and an absence means something.
 
 Requests — the house's huustool protocol (`include/huustool_bridge.py`): `{"id","op",…}` on `yale/request`, the
 answer on `yale/response`, carrying the request's `id`. The lock by id or name, or left out when there's only one:
@@ -125,7 +125,7 @@ A `key=value` config file (`--config <file>`, default `yaletomqtt.cfg`); each ke
 | `mqtt-client` | `yaletomqtt` | client id (prefix) |
 | `mqtt-topic` | `yale` | the topics' prefix |
 | `token-file` | `/var/lib/yaletomqtt/tokens.json` | the OAuth tokens (root only), written by `--authorize` |
-| `refresh` | `43200` | seconds between fresh reads of each lock, published changed or not, and the status (on the clock; min 60) |
+| `refresh` | `21600` | seconds between fresh reads of each lock, published changed or not, and the status (on the clock; min 60) |
 | `requests` | `all` | `all`, `read` (lock and unlock refused), `none` (no requests) |
 | `mqtt-username` | (none) | the broker's login, if it has one |
 | `mqtt-password` | (none) | its password (in the startup line only as `(set)`) |
