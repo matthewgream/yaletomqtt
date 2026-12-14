@@ -10,21 +10,26 @@ VENV = .venv
 ##
 
 all: $(VENV)
-$(VENV): requirements.txt
+# the Bluetooth route's library only where the config uses it
+BLUETOOTH := $(if $(shell grep -E '^bluetooth=(read|all)' $(CFG_SRC)),requirements-bluetooth.txt,)
+$(VENV): requirements.txt requirements-bluetooth.txt $(CFG_SRC)
 	python3 -m venv $(VENV)
 	$(VENV)/bin/pip install -q --upgrade pip
-	$(VENV)/bin/pip install -q -r requirements.txt
+	$(VENV)/bin/pip install -q -r requirements.txt $(addprefix -r ,$(BLUETOOTH))
 	touch $(VENV)
 clean:
-	rm -rf $(VENV) __pycache__
+	rm -rf $(VENV) __pycache__ include/__pycache__
 lint: $(VENV)
-	$(VENV)/bin/python -m py_compile $(TARGET).py
+	$(VENV)/bin/python -m py_compile $(TARGET).py yale_bluetooth.py include/*.py
+# the Bluetooth route against a lock, a Yale and a radio that are made up, on a broker of its own (needs mosquitto, and bluetooth=read|all)
+check: $(VENV)
+	PYTHONDONTWRITEBYTECODE=1 $(VENV)/bin/python test/test_bluetooth.py
 test: $(VENV)
 	$(VENV)/bin/python -u $(TARGET).py --config $(CFG_SRC) --debug true
 # once: sign in with the Yale Home account at the link it prints; the tokens go to the config's token-file
 authorize: $(VENV)
 	$(VENV)/bin/python -u $(TARGET).py --config $(CFG_SRC) --authorize
-.PHONY: install_tool all clean lint test authorize
+.PHONY: install_tool all clean lint check test authorize
 
 ##
 

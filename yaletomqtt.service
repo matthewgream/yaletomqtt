@@ -1,6 +1,6 @@
 [Unit]
 Description=yaletomqtt - Yale Home locks to MQTT and back
-After=network-online.target mosquitto.service
+After=network-online.target mosquitto.service bluetooth.service
 Wants=network-online.target
 
 [Service]

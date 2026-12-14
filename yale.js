@@ -3,8 +3,8 @@
 // -----------------------------------------------------------------------------------------------------------------------------------------
 // yale: the Yale locks, through yaletomqtt - a huustool tool, and on its own: ./yale.js <command>.
 //
-//   yale [status]             the bridge, Yale's cloud and its push, each lock (its bridge, battery, state)
-//   yale state                each lock: locked or not, its door, battery, bridge
+//   yale [status]             the bridge, Yale's cloud and its push, each lock (its bridge, battery, state); Bluetooth, if used
+//   yale state                each lock: locked or not, its door, battery, bridge, Bluetooth
 //   yale lock [lock]          lock it (the lock by name or id; with only one, left out)
 //   yale unlock [lock]        unlock it
 //   yale log [lock] [-n N]    Yale's activity log: who did what, and how
@@ -30,17 +30,23 @@ async function status(ctx) {
     const [{ checks, ping }, all] = await Promise.all([ctx.bridgeStatus(module.exports), locks(ctx)]);
     const yale = ping?.link?.yale;
     if (yale) checks.push({ what: 'yale', level: yale.ok ? (yale.push ? 'ok' : 'warn') : 'bad', text: yale.ok ? `connected, ${yale.push ? 'push updates live' : 'push not connected: polling'}` : 'not connected to Yale' });
+    const near = ping?.link?.bluetooth;
+    if (near) {
+        const refused = Object.values(near.locks || {}).some((l) => l.key === 'refused');
+        const text = !near.ok ? `not listening${near.error ? `: ${near.error}` : ''}` : refused ? 'listening; a lock refuses its key' : 'listening';
+        checks.push({ what: 'bluetooth', level: !near.ok ? 'bad' : refused ? 'warn' : 'ok', text });
+    }
     if (!all.length) checks.push({ what: 'locks', level: 'off', text: `nothing on ${PREFIX}/locks/+` });
     for (const l of all) {
         const problems = [];
-        if (l.bridge === 'offline') problems.push(['bad', 'its bridge is offline']);
+        if (l.bridge === 'offline') problems.push(l.bluetooth === 'online' ? ['warn', 'its bridge is offline (Bluetooth has it)'] : ['bad', 'its bridge is offline']);
         if (l.battery != null && l.battery < 25) problems.push(['warn', `battery ${l.battery} %`]);
         if (l.state === 'jammed') problems.push(['bad', 'jammed']);
         const level = problems.some(([lv]) => lv === 'bad') ? 'bad' : problems.length ? 'warn' : 'ok';
         checks.push({
             what: l.name || l.id,
             level,
-            text: `${l.state}, door ${l.door}, battery ${l.battery ?? '-'} %, bridge ${l.bridge ?? '-'}${problems.length ? ` - ${problems.map(([, t]) => t).join(', ')}` : ''} (${ctx.fmt.since(l.ts)})`,
+            text: `${l.state}, door ${l.door}, battery ${l.battery ?? '-'} %, bridge ${l.bridge ?? '-'}${l.bluetooth ? `, bluetooth ${l.bluetooth}` : ''}${problems.length ? ` - ${problems.map(([, t]) => t).join(', ')}` : ''} (${ctx.fmt.since(l.ts)})`,
         });
     }
     return checks;
@@ -52,7 +58,7 @@ function operate(action) {
         usage: '[lock]',
         write: true,
         run: (ctx, words) => ctx.request(PREFIX, action, lockArgs(words), { timeout: LOCK_TIMEOUT }),
-        show: (ctx, r) => ctx.print(`${r.lock}: ${r.action} done - ${r.state}, door ${r.door}`),
+        show: (ctx, r) => ctx.print(`${r.lock}: ${r.action} done${r.route ? ` (${r.route})` : ''} - ${r.state}, door ${r.door}`),
     };
 }
 
@@ -69,13 +75,14 @@ module.exports = {
             run: locks,
             show: (ctx, all) =>
                 ctx.table(
-                    [{ title: 'lock' }, { title: 'state' }, { title: 'door' }, { title: 'battery', align: 'right' }, { title: 'bridge' }, { title: 'as of' }],
+                    [{ title: 'lock' }, { title: 'state' }, { title: 'door' }, { title: 'battery', align: 'right' }, { title: 'bridge' }, { title: 'bluetooth' }, { title: 'as of' }],
                     all.map((l) => [
                         l.name || l.id,
                         l.state === 'locked' ? ctx.level('ok', l.state) : ctx.level('warn', l.state),
                         l.door,
                         l.battery != null ? `${l.battery} %` : '-',
                         l.bridge === 'offline' ? ctx.level('bad', 'offline') : l.bridge || '-',
+                        l.bluetooth === 'offline' ? ctx.level('warn', 'offline') : l.bluetooth || '-',
                         ctx.fmt.since(l.ts),
                     ])
                 ),
@@ -114,7 +121,7 @@ module.exports = {
                               ? `door ${e.door}`
                               : e.type === 'request'
                                 ? `request ${e.ok ? 'done' : `refused: ${e.error}`}`
-                                : `${e.type} ${e.state || e.bridge || ''}`;
+                                : `${e.type} ${e.state || e.bridge || e.bluetooth || ''}`;
                     ctx.print(`${ctx.fmt.clock(e.ts || m.t)}  ${e.lock || ''}  ${what}`);
                 });
             },

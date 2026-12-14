@@ -9,14 +9,18 @@
 # account. Once: --authorize, and sign in with the Yale Home account at the link it prints; the tokens are kept, and refreshed, in
 # the token file.
 #
+# And, with bluetooth=read|all, over this machine's own Bluetooth (yale_bluetooth.py): its own reading of each lock in reach, beside
+# Yale's and published on the same topics - so that a Wi-Fi bridge that's offline, or Yale itself, isn't missed.
+#
 #   <topic>/locks/<id>   retained, each lock: {"id","name","house_id","model","state":"locked|unlocked|locking|unlocking|jammed|unknown",
 #                        "door":"open|closed|unknown|disabled","battery":0-100,"bridge":"online|offline","ts"}
+#                        with Bluetooth also "bluetooth":"online|offline" and "route":"bluetooth|bridge|null" (where the state's from)
 #                        - every lock at start: a subscription gets them all, then their changes; and each refresh, read afresh
 #                        and published changed or not (a lock left alone says nothing for days)
 #   <topic>/events       each operation: {"type":"lock","lock","id","action","state","by","method","ts"}, from Yale's log (who, how);
 #                        each door change: {"type":"door","lock","id","door","action","ts"};
 #                        a state the lock reported with no operation behind it in Yale's log (its bridge back, a turn while it
-#                        was away): {"type":"state","lock","id","state","was","ts"}; the bridge: {"type":"bridge","lock","id","bridge","ts"};
+#                        was away): {"type":"state","lock","id","state","was","ts"} (with "route":"bluetooth", seen over that alone); the bridge: {"type":"bridge","lock","id","bridge","ts"};
 #                        and {"type":"request","ok":false,"error"} for a refused request
 #   <topic>/status       retained: online (connected to Yale, push running) / offline - and afresh each refresh, its beat: a
 #                        status said once, at the connection, is gone from a few days' archive
@@ -29,9 +33,13 @@
 #   mqtt-server=mqtt://localhost mqtt-client=yaletomqtt mqtt-topic=yale token-file=/var/lib/yaletomqtt/tokens.json debug=false
 #   refresh=21600 (seconds: each lock afresh and the status, on the clock - UTC 00:00, 06:00, 12:00, 18:00 - changed or not)
 #   requests=all (read: lock and unlock refused; none: no requests) mqtt-username= mqtt-password= (the broker's login, if it has one)
+#   bluetooth=none (read: the locks' state over Bluetooth too; all: lock and unlock as well, Bluetooth first, then the bridge)
+#   bluetooth-adapter= (hci0, say; the default one) bluetooth-poll=900 bluetooth-connected=false (true: the link kept)
+#   bluetooth-file=/var/lib/yaletomqtt/bluetooth.json (the locks' addresses and keys, from Yale; root only)
 # -----------------------------------------------------------------------------------------------------------------------------------------
 
 import asyncio
+import contextlib
 import gc
 import json
 import logging
@@ -41,6 +49,7 @@ import signal
 import sys
 import time
 from pathlib import Path
+from typing import NamedTuple
 from urllib.parse import urlparse
 
 import aiohttp
@@ -109,9 +118,20 @@ REQUESTS = config.get("requests", "all")
 REFRESH = max(int(config.get("refresh", "21600")), 60)
 MQTT_USERNAME = config.get("mqtt-username", "")
 MQTT_PASSWORD = config.get("mqtt-password", "")
+BLUETOOTH = config.get("bluetooth", "none")
+if BLUETOOTH not in ("none", "read", "all"):
+    raise SystemExit(f"config: bluetooth: one of none, read, all (not {BLUETOOTH!r})")
+BLUETOOTH_ADAPTER = config.get("bluetooth-adapter", "")
+BLUETOOTH_POLL = max(int(config.get("bluetooth-poll", "900")), 60)
+BLUETOOTH_CONNECTED = config.get("bluetooth-connected", "false") in ("true", "1")
+BLUETOOTH_FILE = Path(config.get("bluetooth-file", "/var/lib/yaletomqtt/bluetooth.json"))
+BLUETOOTH_TIMEOUT = 20  # lock or unlock over Bluetooth: no answer by then, and the bridge is tried
+LOCAL_INTERVAL = 15  # with Bluetooth: look for a lock gone out of reach
+SAME_WINDOW = 30  # the same change, told by both routes within this: one event
 LOG_LIMIT = 50  # a log request: at most this many activities
 
 logging.basicConfig(level=logging.DEBUG if DEBUG else logging.WARNING, format="%(name)s: %(message)s")
+logging.getLogger("yalexs.api_async").setLevel(logging.INFO)  # its debug is Yale's answers whole: a lock's offline key is in them
 log = print
 
 
@@ -205,9 +225,14 @@ class TokenGateway(Gateway):
         return self.authentication
 
 
-# Home Assistant's YaleData: the offline (Bluetooth) key is only noted - it's what a local route to the lock would need, never logged
+# Home Assistant's YaleData: the offline (Bluetooth) key goes to the Bluetooth route, or is only noted - never logged
 class YaleData(YaleXSData):
+    learn = None  # the Bluetooth route's, if there is one: a lock's address and key
+
     def async_offline_key_discovered(self, detail):
+        if self.learn:
+            self.learn(detail)
+            return
         log(f"yale: {detail.device_name}: an offline key is available (slot {detail.offline_slot}) - for a local, Bluetooth route")
 
     async def refresh_detail(self, lock_id):  # yalexs's own refresh, which keeps the pushed lock and door state; it runs it only daily
@@ -245,6 +270,11 @@ def method_of(activity):
     return "mobile" if activity.operated_by else None  # neither who nor how: a push of the lock's state, not an operation
 
 
+class Near(NamedTuple):  # a lock by its id and name, as yalexs's are asked for
+    device_id: str
+    device_name: str
+
+
 class Bridge:
     def __init__(self):
         self.data = None
@@ -257,6 +287,15 @@ class Bridge:
         self.gateway = None
         self.detail_at = {}  # lock id -> when its detail was last read
         self.newest = {}  # lock id -> the start of the newest operation published, or there at start: older ones aren't news
+        self.status_was = None  # the last published
+        self.cloud = {}  # with Bluetooth: lock id -> its state from Yale, and since when
+        self.told = {}  # with Bluetooth: (lock id, kind) -> the last change it told, and when: the same one from Yale isn't news
+        self.tasks = set()
+        self.local = None
+        if BLUETOOTH != "none":
+            from yale_bluetooth import LocalLocks  # only here: without it, its library needn't be installed
+
+            self.local = LocalLocks(BLUETOOTH_FILE, self.local_changed, self.local_refused, BLUETOOTH_ADAPTER, BLUETOOTH_POLL, BLUETOOTH_CONNECTED, log)
         self.requests = Requests(
             "yaletomqtt",
             self.publish,
@@ -293,9 +332,11 @@ class Bridge:
         except asyncio.QueueFull:
             pass
 
+    # online: connected to Yale - or, with Bluetooth, a lock reached without it
     async def status(self, online):
         self.online = online
-        await self.publish("status", "online" if online else "offline", retain=True)
+        self.status_was = online or bool(self.local and self.local.online)
+        await self.publish("status", "online" if self.status_was else "offline", retain=True)
 
     # ---- state
 
@@ -303,6 +344,11 @@ class Bridge:
         return self.data.activity_stream.get_latest_device_activity(lock_id, types)
 
     def lock_state(self, lock_id):
+        if self.local is None:
+            return self.cloud_state(lock_id)
+        return self.merged(lock_id, self.cloud_state(lock_id) if self.data is not None else None)
+
+    def cloud_state(self, lock_id):
         detail = self.data.get_device_detail(lock_id)
         lock_activity = self.latest(lock_id, {ActivityType.LOCK_OPERATION})
         without_operator = self.latest(lock_id, {ActivityType.LOCK_OPERATION_WITHOUT_OPERATOR})
@@ -326,6 +372,36 @@ class Bridge:
             "bridge": None if detail.bridge is None else ("online" if detail.bridge_is_online else "offline"),
         }
 
+    # Yale's state and Bluetooth's, as one. The one that can see the lock; both can and differ: the one that has the later word (and
+    # Bluetooth, if that's Yale's, is asked to look again). Yale not connected: what it last said of the lock, but not its state
+    def merged(self, lock_id, cloud):
+        near = self.local.get(lock_id)
+        reached = cloud is not None and cloud["bridge"] != "offline" and cloud["state"] != "unknown"
+        if cloud is not None:
+            said = (cloud["state"], cloud["door"], reached)
+            if self.cloud.get(lock_id, {}).get("said") != said:
+                self.cloud[lock_id] = {"said": said, "at": time.time()}
+            self.cloud[lock_id]["state"] = cloud
+        elif lock_id in self.cloud:
+            cloud = {**self.cloud[lock_id]["state"], "state": "unknown", "bridge": "offline"}
+            if cloud["door"] != "disabled":
+                cloud["door"] = "unknown"
+        else:
+            known = near.known
+            cloud = {"id": lock_id, "name": known["name"], "house_id": known["house_id"], "model": known["model"], "state": "unknown", "door": "unknown" if known["door_sensor"] else "disabled", "battery": None, "bridge": "offline"}
+        online = bool(near and near.online)
+        route = "bridge" if reached else None
+        if online:
+            door = near.door if cloud["door"] != "disabled" else "disabled"
+            if not reached or (near.state, door) == (cloud["state"], cloud["door"]) or near.read_at >= self.cloud[lock_id]["at"]:
+                route = "bluetooth"
+                cloud = {**cloud, "state": near.state, "door": door}
+            else:
+                near.ask()
+        if near and near.battery is not None and (cloud["battery"] is None or (online and not reached)):
+            cloud = {**cloud, "battery": near.battery}  # the two reckon it differently: the bridge's, while there is one
+        return {**cloud, "bluetooth": "online" if online else "offline", "route": route}
+
     async def update(self, lock_id, force=False):
         state = self.lock_state(lock_id)
         before = self.states.get(lock_id)
@@ -337,7 +413,14 @@ class Bridge:
         if before and state["bridge"] is not None and before.get("bridge") != state["bridge"]:
             log(f"yale: {state['name']}: its bridge is {state['bridge']}")
             self.event({"type": "bridge", "lock": state["name"], "id": lock_id, "bridge": state["bridge"]})
-        self.activities(lock_id, state, before)
+        if self.local:
+            if before and before.get("bluetooth") != state["bluetooth"]:
+                log(f"bluetooth: {state['name']}: {'in reach, and read' if state['bluetooth'] == 'online' else 'out of reach'}")
+                self.event({"type": "bluetooth", "lock": state["name"], "id": lock_id, "bluetooth": state["bluetooth"]})
+            if (self.online or self.local.online) != self.status_was:
+                await self.status(self.online)
+        if self.data is not None:
+            self.activities(lock_id, state, before)
 
     async def refresh(self, lock_id):
         self.detail_at[lock_id] = time.time()
@@ -368,6 +451,8 @@ class Bridge:
                     asyncio.get_running_loop().create_task(self.lookup(lock_id, started, before["state"] if before else None))
                 elif started > self.newest.get(lock_id, 0):
                     self.operation(lock_id, state, activity)
+            elif self.was_told(lock_id, "door", getattr(ACTIVITY_ACTION_STATES.get(activity.action), "value", None), started):
+                continue
             elif not (activity.was_pushed and before and before["door"] == state["door"]):  # not the same door state again
                 self.event({"type": "door", "lock": state["name"], "id": lock_id, "door": state["door"], "action": activity.action, "ts": int(started)})
 
@@ -376,6 +461,8 @@ class Bridge:
         self.newest[lock_id] = max(self.newest.get(lock_id, 0), started)
         by = activity.operated_by if isinstance(activity, LockOperationActivity) else None
         left = STATES.get(ACTIVITY_ACTION_STATES.get(activity.action), state["state"])  # the state it left, not the one now: it may have moved on
+        if self.was_told(lock_id, "lock", left, started):
+            return
         self.event({"type": "lock", "lock": state["name"], "id": lock_id, "action": activity.action, "state": left, "by": by, "method": method_of(activity), "ts": int(started)})
 
     # a pushed state, without who or how: the operation behind it from Yale's log (yalexs keeps that only if it's timed after the
@@ -401,6 +488,68 @@ class Bridge:
         if not operations and was is not None and was != state["state"]:
             self.event({"type": "state", "lock": state["name"], "id": lock_id, "state": state["state"], "was": was, "ts": int(pushed_at)})
 
+    # ---- Bluetooth's changes: published as Yale's are, and their events
+
+    def spawn(self, coroutine):
+        task = asyncio.get_running_loop().create_task(coroutine)
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
+
+    def tell(self, lock_id, kind, value):
+        self.told[(lock_id, kind)] = value, time.time()
+
+    def was_told(self, lock_id, kind, value, at):
+        told = self.told.get((lock_id, kind))
+        return told is not None and told[0] == value and abs(told[1] - at) <= SAME_WINDOW
+
+    def learn(self, detail):
+        self.local.learn({
+            "id": detail.device_id,
+            "name": detail.device_name,
+            "house_id": detail.house_id,
+            "model": detail.model,
+            "door_sensor": bool(detail.doorsense),
+            "address": detail.mac_address,
+            "serial": detail.serial_number,
+            "key": detail.offline_key,
+            "slot": detail.offline_slot,
+        })  # fmt: skip
+
+    def local_refused(self, lock_id):
+        if self.data is not None:
+            self.spawn(self.refresh(lock_id))  # its detail, with the key as it is now: learn has it
+
+    def local_changed(self, near, state_was, door_was):
+        lock_id = near.known["id"]
+        published = self.states.get(lock_id)
+        self.spawn(self.update(lock_id))
+        if door_was != near.door and "unknown" not in (door_was, near.door) and published and published["door"] not in ("disabled", near.door):
+            self.tell(lock_id, "door", near.door)
+            self.event({"type": "door", "lock": near.name, "id": lock_id, "door": near.door, "action": "dooropen" if near.door == "open" else "doorclosed"})
+        if near.state in ("locked", "unlocked") and published and published["state"] not in ("unknown", near.state):
+            settled = published["state"] if published["state"] in ("locked", "unlocked", "jammed") else {"locked": "unlocked", "unlocked": "locked"}[near.state]
+            if self.was_told(lock_id, "lock", near.state, time.time()):
+                return  # a request's own
+            if self.data is not None and published["bridge"] == "online":
+                self.spawn(self.lookup(lock_id, time.time(), settled))  # who and how: in Yale's log, if its bridge has passed it on
+            else:
+                self.event({"type": "state", "lock": near.name, "id": lock_id, "state": near.state, "was": settled, "route": "bluetooth"})
+
+    # what nothing signals: a lock gone out of reach; and the refresh's beat, while Yale isn't connected to do it
+    async def local_forever(self):
+        next_refresh = (int(time.time()) // REFRESH + 1) * REFRESH
+        while True:
+            await asyncio.sleep(LOCAL_INTERVAL)
+            clock = time.time() >= next_refresh
+            if clock:
+                next_refresh = (int(time.time()) // REFRESH + 1) * REFRESH
+            if self.data is not None and self.online:
+                clock = False  # run_yale's
+            for lock_id in list(self.local.locks):
+                await self.update(lock_id, force=clock)
+            if clock:
+                await self.status(self.online)
+
     def changed(self, lock_id):
         loop = asyncio.get_running_loop()
         state = self.states.get(lock_id)
@@ -412,12 +561,18 @@ class Bridge:
 
     def ping(self):
         locks = [{"name": st["name"], "id": lock_id, "state": st["state"], "bridge": st["bridge"]} for lock_id, st in self.states.items()]
-        return {"link": {"yale": {"ok": self.online, "connected": self.data is not None, "push": None if self.data is None else bool(self.data.push_updates_connected)}, "locks": locks}}
+        link = {"yale": {"ok": self.online, "connected": self.data is not None, "push": None if self.data is None else bool(self.data.push_updates_connected)}, "locks": locks}
+        if self.local:
+            link["bluetooth"] = self.local.describe()
+        return {"link": link}
 
-    def choose(self, r):
-        if self.data is None:
+    def choose(self, r, near=False):  # near: the locks known to Bluetooth will do, without Yale
+        if self.data is not None:
+            locks = list(self.data.locks)
+        elif near and self.local and self.local.locks:
+            locks = [Near(x.known["id"], x.name) for x in self.local.locks.values()]
+        else:
             raise RequestError("not connected to Yale yet")
-        locks = list(self.data.locks)
         if r.get("lock") is not None:
             want = str(r["lock"]).lower()
             matches = [x for x in locks if x.device_id.lower() == want or (x.device_name or "").lower() == want]
@@ -427,8 +582,35 @@ class Bridge:
             raise RequestError(f'no single lock {r.get("lock", "")!r} (there\'s: {", ".join(f"{x.device_name} [{x.device_id}]" for x in locks)})')
         return matches[0]
 
+    # over Bluetooth: its result; or None, for the bridge to be asked. Refused by the lock itself (jammed): that's the answer
+    async def operate_near(self, lock, action):
+        near = self.local.get(lock.device_id) if self.local and BLUETOOTH == "all" else None
+        if near is None:
+            return None
+        from yale_bluetooth import LockRefused, Unreached
+
+        self.tell(lock.device_id, "lock", "locked" if action == "lock" else "unlocked")  # before: the lock reports it before it answers
+        try:
+            state = await near.operate(action, BLUETOOTH_TIMEOUT)
+        except LockRefused as e:
+            self.told.pop((lock.device_id, "lock"), None)
+            raise RequestError(f"{action}: the lock answered that it can't: {e}") from None
+        except Unreached as e:
+            self.told.pop((lock.device_id, "lock"), None)
+            log(f"request: {action} {lock.device_name}: not over Bluetooth: {e}")
+            if self.data is None:
+                raise RequestError(f"{action}: not over Bluetooth ({e}), and not connected to Yale") from None
+            return None
+        self.tell(lock.device_id, "lock", state)
+        self.event({"type": "lock", "lock": lock.device_name, "id": lock.device_id, "action": action, "state": state, "by": None, "method": "bluetooth"})
+        await self.update(lock.device_id)
+        return {"lock": lock.device_name, "id": lock.device_id, "action": action, "state": state, "door": self.states[lock.device_id]["door"], "route": "bluetooth"}
+
     async def operate(self, r, action):
-        lock = self.choose(r)
+        lock = self.choose(r, near=BLUETOOTH == "all")
+        begun = time.time()
+        if (done := await self.operate_near(lock, action)) is not None:
+            return done
         detail = self.data.get_device_detail(lock.device_id)
         hyper_bridge = bool(detail.bridge and detail.bridge.hyper_bridge)
         log(f"request: {action} {lock.device_name} [{lock.device_id}]{' (its bridge is offline)' if detail.bridge and not detail.bridge_is_online else ''}")
@@ -448,21 +630,25 @@ class Bridge:
         task = asyncio.create_task(data.async_operate_lock(lock.device_id, operation, data.push_updates_connected, hyper_bridge))
         self.pending.add(task)
         task.add_done_callback(result)
-        done, _ = await asyncio.wait({task}, timeout=REQUEST_TIMEOUT)
+        done, _ = await asyncio.wait({task}, timeout=REQUEST_TIMEOUT - (time.time() - begun))
         if not done:
             raise RequestError(f"{action} has had no answer in {REQUEST_TIMEOUT}s (the lock or its bridge offline?) - still waiting for one")
         if (e := task.exception()) is not None:
             raise RequestError(f"{action} failed: {type(e).__name__}: {e}")
         state = self.lock_state(lock.device_id)
-        return {"lock": state["name"], "id": lock.device_id, "action": action, "state": state["state"], "door": state["door"]}
+        return {"lock": state["name"], "id": lock.device_id, "action": action, "state": state["state"], "door": state["door"], **({"route": "bridge"} if self.local else {})}
 
     async def op_refresh(self, r):
-        if self.data is None:
+        if self.data is None and not (self.local and self.local.locks):
             raise RequestError("not connected to Yale yet")
-        for lock in list(self.data.locks):
-            await self.refresh(lock.device_id)
-            await self.update(lock.device_id, force=True)
-        return {"locks": [self.states[lock.device_id] for lock in self.data.locks if lock.device_id in self.states]}
+        ids = [lock.device_id for lock in self.data.locks] if self.data is not None else list(self.local.locks)
+        for lock_id in ids:
+            if self.data is not None:
+                await self.refresh(lock_id)
+            if self.local and (near := self.local.get(lock_id)):
+                near.ask()  # its reading, when it comes
+            await self.update(lock_id, force=True)
+        return {"locks": [self.states[lock_id] for lock_id in ids if lock_id in self.states]}
 
     async def op_log(self, r):
         lock = self.choose(r)
@@ -497,9 +683,19 @@ class Bridge:
         await gateway.async_setup({CONF_BRAND: Brand.YALE_GLOBAL})
         await gateway.async_authenticate()
         self.gateway = gateway
-        self.data = YaleData(gateway)
-        await self.data.async_setup()
+        data = YaleData(gateway)
+        if self.local:
+            data.learn = self.learn
+        try:
+            await data.async_setup()
+        except BaseException:
+            with contextlib.suppress(Exception):
+                await data.async_stop()
+            raise
+        self.data = data  # only now: until it has its locks, there's nothing to ask it (and Bluetooth's do)
         locks = list(self.data.locks)
+        if self.local:
+            self.local.keep([lock.device_id for lock in locks])
         for lock in locks:
             self.detail_at[lock.device_id] = time.time()  # the setup has just read them
         log(f"yale: connected, {len(locks)} lock(s): {', '.join(f'{x.device_name} [{x.device_id}]' for x in locks)}")
@@ -552,6 +748,9 @@ class Bridge:
                         self.data = None
                     if self.online:
                         await self.status(False)
+                        if self.local:  # what's left of each lock: what Bluetooth has
+                            for lock_id in list(self.states):
+                                await self.update(lock_id)
             log(f"yale: reconnecting in {delay}s")
             await asyncio.sleep(delay)
             delay = min(delay * 2, RECONNECT_MAX)
@@ -594,12 +793,17 @@ async def main():
     log(f"yaletomqtt: Yale Home, to {MQTT_SERVER} {TOPIC}/#")
     bridge = Bridge()
     tasks = [asyncio.create_task(bridge.mqtt_forever()), asyncio.create_task(bridge.yale_forever())]
+    if bridge.local:
+        log(f"bluetooth: {'the locks read' if BLUETOOTH == 'read' else 'the locks read, locked and unlocked'} over it too (bluetooth={BLUETOOTH}), read every {BLUETOOTH_POLL}s{', the link kept' if BLUETOOTH_CONNECTED else ''}")
+        tasks += [asyncio.create_task(bridge.local.forever()), asyncio.create_task(bridge.local_forever())]
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(sig, stop.set)
     await stop.wait()
     log("stopping")
+    if bridge.local:
+        await bridge.local.stop()
     await bridge.status(False)
     for task in list(bridge.pending):  # operations still waiting for Yale: ended first, while their connections can still close
         task.cancel()
